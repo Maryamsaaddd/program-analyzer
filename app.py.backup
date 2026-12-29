@@ -1,0 +1,489 @@
+import argparse
+import json
+import os
+import sys
+
+from parsers.cpp_parser import parse_cpp
+from parsers.java_parser import parse_java
+from cfg.cfg_builder import build_cfg
+
+from analyses.call_graph import build_call_graph
+
+from analyses.reaching_definitions import analyze_reaching_definitions
+from analyses.live_variables import analyze_live_variables
+from analyses.available_expressions import analyze_available_expressions
+from analyses.very_busy_expressions import analyze_very_busy_expressions
+from analyses.pointer_analysis import analyze_program_pointer_parameters
+from analyses.andersen_pointer_analysis import analyze_andersen
+from analyses.null_dereference import analyze_null_dereferences
+from analyses.dead_code import analyze_dead_code
+from analyses.redundant_definitions import analyze_redundant_definitions
+from analyses.uninitialized_variables import analyze_uninitialized_variables
+from analyses.dangling_pointer import analyze_dangling_pointer_returns
+
+from visualization.graph_visualizer import (
+    visualize_cfg,
+    visualize_all_cfgs_with_analysis
+)
+
+
+SUPPORTED_ANALYSES = [
+    "reaching_definitions",
+    "live_variables",
+    "available_expressions",
+    "very_busy_expressions",
+    "pointer_analysis",
+    "andersen_pointer_analysis",
+    "null_dereference",
+    "dead_code",
+    "redundant_definitions",
+    "uninitialized_variables",
+    "dangling_pointer"
+]
+
+
+def save_json(data, output_path):
+    """Save analysis results as formatted JSON."""
+
+    directory = os.path.dirname(output_path)
+
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+
+    with open(output_path, "w", encoding="utf-8") as file:
+        json.dump(data, file, indent=4, default=str)
+
+    print(f"JSON saved: {output_path}")
+
+
+def analyze_cpp(file_path, output_directory, selected_analysis, visualize):
+    """Run the complete analysis pipeline for a C++ program."""
+
+    print("\n========== C++ PROGRAM ANALYZER ==========\n")
+
+    os.makedirs(output_directory, exist_ok=True)
+
+    print("[1/6] Parsing C++ source code...")
+
+    program = parse_cpp(file_path)
+
+    print("Parsing completed.")
+    print("Functions found:", len(program.functions))
+
+    save_json(
+        program.to_dict(),
+        os.path.join(output_directory, "ir.json")
+    )
+
+    print("\n[2/6] Building Control Flow Graphs...")
+
+    cfgs = {}
+    functions = {
+        function.name: function
+        for function in program.functions
+    }
+
+    for function in program.functions:
+        cfg = build_cfg(function)
+        cfgs[function.name] = cfg
+
+        print(
+            f"  {function.name}: "
+            f"{len(cfg.nodes)} nodes, "
+            f"{len(cfg.edges)} edges"
+        )
+
+    save_json(
+        {
+            name: cfg.to_dict()
+            for name, cfg in cfgs.items()
+        },
+        os.path.join(output_directory, "cfg.json")
+    )
+
+    print("\n[3/6] Building Call Graph...")
+
+    call_graph = build_call_graph(program)
+
+    print("Call graph nodes:", len(call_graph.nodes))
+    print("Call graph edges:", len(call_graph.edges))
+
+    save_json(
+        call_graph.to_dict(),
+        os.path.join(output_directory, "call_graph.json")
+    )
+
+    print("\n[4/6] Running Dataflow Analyses...")
+
+    analysis_functions = {
+        "reaching_definitions": analyze_reaching_definitions,
+        "live_variables": analyze_live_variables,
+        "available_expressions": analyze_available_expressions,
+        "very_busy_expressions": analyze_very_busy_expressions,
+        "dead_code": analyze_dead_code,
+        "redundant_definitions": analyze_redundant_definitions
+    }
+
+    analysis_results = {}
+
+    analyses_to_run = (
+        SUPPORTED_ANALYSES
+        if selected_analysis == "all"
+        else [selected_analysis]
+    )
+
+    if "pointer_analysis" in analyses_to_run:
+        print("\n  Running Flow-Sensitive Pointer Analysis...")
+
+        pointer_results = analyze_program_pointer_parameters(program)
+
+        analysis_results["pointer_analysis"] = {
+            name: result.to_dict()
+            for name, result in pointer_results.items()
+        }
+
+        print("  Flow-Sensitive Pointer Analysis completed.")
+
+    if "andersen_pointer_analysis" in analyses_to_run:
+        print("\n  Running Andersen's Pointer Analysis...")
+
+        andersen_result = analyze_andersen(program)
+
+        analysis_results["andersen_pointer_analysis"] = (
+            andersen_result.to_dict()
+        )
+
+        print(
+            "  Andersen analysis completed in "
+            f"{andersen_result.iterations} iteration(s)."
+        )
+
+        print(
+            "  Pointer variables:",
+            len(andersen_result.points_to)
+        )
+
+        for variable, targets in sorted(
+            andersen_result.points_to.items()
+        ):
+            print(f"    {variable} -> {sorted(targets)}")
+
+        print(
+            "  Alias relationships:",
+            sum(
+                len(aliases)
+                for aliases in andersen_result.aliases.values()
+            ) // 2
+        )
+
+    if "null_dereference" in analyses_to_run:
+        print("\n  Running Null-Dereference Analysis...")
+
+        null_results = {}
+
+        for function_name, cfg in cfgs.items():
+            function = functions[function_name]
+
+            result = analyze_null_dereferences(
+                cfg,
+                function.parameters
+            )
+
+            null_results[function_name] = result.to_dict()
+
+            print(
+                f"  {function_name}: "
+                f"{len(result.findings)} finding(s)"
+            )
+
+            for finding in result.findings:
+                print(
+                    f"    Line {finding.line}: "
+                    f"{finding.severity.upper()} - "
+                    f"{finding.message}"
+                )
+
+        analysis_results["null_dereference"] = null_results
+
+        print("  Null-Dereference Analysis completed.")
+
+    if "uninitialized_variables" in analyses_to_run:
+        print("\n  Running Uninitialized-Variable Analysis...")
+
+        uninitialized_results = {}
+
+        for function_name, cfg in cfgs.items():
+            function = functions[function_name]
+
+            result = analyze_uninitialized_variables(
+                cfg,
+                function.parameters
+            )
+
+            uninitialized_results[function_name] = result.to_dict()
+
+            print(
+                f"  {function_name}: "
+                f"{len(result.findings)} finding(s)"
+            )
+
+            for finding in result.findings:
+                print(
+                    f"    Line {finding.line}: "
+                    f"{finding.severity.upper()} - "
+                    f"{finding.variable}: "
+                    f"{finding.message}"
+                )
+
+        analysis_results["uninitialized_variables"] = (
+            uninitialized_results
+        )
+
+        print("  Uninitialized-Variable Analysis completed.")
+
+    if "dangling_pointer" in analyses_to_run:
+        print("\n  Running Dangling-Pointer Return Analysis...")
+
+        dangling_result = analyze_dangling_pointer_returns(program)
+
+        analysis_results["dangling_pointer"] = (
+            dangling_result.to_dict()
+        )
+
+        print(
+            "  Dangling-pointer findings:",
+            len(dangling_result.findings)
+        )
+
+        for finding in dangling_result.findings:
+            print(
+                f"    Line {finding.line}: "
+                f"{finding.severity} - "
+                f"{finding.function_name}(): "
+                f"{finding.message}"
+            )
+
+        print("  Dangling-Pointer Analysis completed.")
+
+    special_analyses = (
+        "pointer_analysis",
+        "andersen_pointer_analysis",
+        "null_dereference",
+        "uninitialized_variables",
+        "dangling_pointer"
+    )
+
+    for analysis_name in analyses_to_run:
+
+        if analysis_name in special_analyses:
+            continue
+
+        print(f"\n  Running {analysis_name}...")
+
+        function_results = {}
+
+        for function_name, cfg in cfgs.items():
+
+            result = analysis_functions[analysis_name](cfg)
+
+            function_results[function_name] = result.to_dict()
+
+            if analysis_name == "dead_code":
+                print(
+                    f"  {function_name}: "
+                    f"{len(result.findings)} dead-code finding(s)"
+                )
+
+                for finding in result.findings:
+                    print(
+                        f"    Line {finding.line}: "
+                        f"'{finding.variable}' - "
+                        f"{finding.reason}"
+                    )
+
+            elif analysis_name == "redundant_definitions":
+                print(
+                    f"  {function_name}: "
+                    f"{result.overwritten_count} "
+                    f"overwritten definition(s)"
+                )
+
+                for finding in result.findings:
+                    print(
+                        f"    Line {finding.line}: "
+                        f"'{finding.variable}' - "
+                        f"{finding.reason}"
+                    )
+
+        analysis_results[analysis_name] = function_results
+
+        print(f"  {analysis_name} completed.")
+
+    save_json(
+        analysis_results,
+        os.path.join(output_directory, "analysis_results.json")
+    )
+
+    print("\n[5/6] Generating Visualizations...")
+
+    if visualize:
+
+        for function_name, cfg in cfgs.items():
+
+            output_path = os.path.join(
+                output_directory,
+                "cfg",
+                function_name
+            )
+
+            generated = visualize_cfg(
+                cfg,
+                output_path=output_path
+            )
+
+            print("  CFG:", generated)
+
+        for analysis_name in analyses_to_run:
+
+            if analysis_name in (
+                "null_dereference",
+                "dead_code",
+                "redundant_definitions",
+                "uninitialized_variables",
+                "andersen_pointer_analysis",
+                "dangling_pointer"
+            ):
+                print(
+                    f"  {analysis_name} visualization "
+                    "will be added in a later visualization update."
+                )
+                continue
+
+            print(f"\n  Visualizing {analysis_name}...")
+
+            generated = visualize_all_cfgs_with_analysis(
+                program,
+                analysis_name,
+                output_directory=os.path.join(
+                    output_directory,
+                    "analysis",
+                    analysis_name
+                )
+            )
+
+            for function_name, path in generated.items():
+                print(f"    {function_name}: {path}")
+
+    else:
+        print("Visualization skipped.")
+
+    print("\n[6/6] Analysis completed.")
+
+    print("\n========== SUMMARY ==========")
+    print("Language: C++")
+    print("Functions analyzed:", len(program.functions))
+    print("Analyses executed:", ", ".join(analyses_to_run))
+    print("Output directory:", output_directory)
+    print("\n========== SUCCESS ==========\n")
+
+
+def analyze_java(file_path, output_directory):
+    """Parse Java source code and export extracted information."""
+
+    print("\n========== JAVA PROGRAM ANALYZER ==========\n")
+
+    os.makedirs(output_directory, exist_ok=True)
+
+    print("[1/2] Parsing Java source code...")
+
+    program = parse_java(file_path)
+
+    print("Parsing completed.")
+    print("Methods found:", len(program["functions"]))
+
+    save_json(
+        program,
+        os.path.join(output_directory, "java_analysis.json")
+    )
+
+    print("\n[2/2] Java parsing completed.")
+
+    print("\n========== SUMMARY ==========")
+    print("Language: Java")
+    print("Methods extracted:", len(program["functions"]))
+    print("Output directory:", output_directory)
+    print("Note: Java CFG and dataflow analysis are not yet supported.")
+    print("\n========== SUCCESS ==========\n")
+
+
+def main():
+
+    parser = argparse.ArgumentParser(
+        description="Static Program Analyzer"
+    )
+
+    parser.add_argument(
+        "file",
+        help="Path to the C++ or Java source file"
+    )
+
+    parser.add_argument(
+        "--analysis",
+        choices=SUPPORTED_ANALYSES + ["all"],
+        default="all",
+        help="Select the analysis to execute (default: all)"
+    )
+
+    parser.add_argument(
+        "--output",
+        default="output/results",
+        help="Output directory (default: output/results)"
+    )
+
+    parser.add_argument(
+        "--no-visualization",
+        action="store_true",
+        help="Skip CFG visualization"
+    )
+
+    args = parser.parse_args()
+
+    file_path = args.file
+
+    if not os.path.isfile(file_path):
+        print(f"ERROR: File not found: {file_path}")
+        sys.exit(1)
+
+    extension = os.path.splitext(file_path)[1].lower()
+
+    try:
+
+        if extension == ".cpp":
+
+            analyze_cpp(
+                file_path,
+                args.output,
+                args.analysis,
+                not args.no_visualization
+            )
+
+        elif extension == ".java":
+
+            analyze_java(
+                file_path,
+                args.output
+            )
+
+        else:
+            print("ERROR: Unsupported file extension.")
+            print("Supported extensions: .cpp and .java")
+            sys.exit(1)
+
+    except Exception as error:
+        print("\nERROR: Analysis failed.")
+        print(f"Reason: {error}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
