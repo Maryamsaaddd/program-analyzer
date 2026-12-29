@@ -1,0 +1,12 @@
+int main() {
+    int x = 10;
+    int y = 20;
+
+    int* p = &x;
+
+    p = &y;
+
+    int z = *p;
+
+    return z;
+}
